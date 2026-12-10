@@ -15,6 +15,7 @@
 package githubapp
 
 import (
+	"bytes"
 	"io"
 	"maps"
 	"net/http"
@@ -145,4 +146,200 @@ func assertCacheTestRequest(
 		t.Fatalf("incorrect response status: expected %d, actual %d", expectedStatus, actual)
 	}
 	return resp
+}
+
+func TestScopedCacheSurvivesTokenRotationAndDoesNotStoreAuth(t *testing.T) {
+	const requestURL = "https://api.github.com/repos/palantir/go-githubapp/issues/437"
+
+	memoryCache := httpcache.NewMemoryCache()
+	responseDate := time.Now().UTC().Format(http.TimeFormat)
+
+	tokens := []string{"token secret-1", "token secret-2"}
+	authCalls := 0
+	rotatingAuth := func(next http.RoundTripper) http.RoundTripper {
+		return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			tok := tokens[authCalls]
+			authCalls++
+			// Intentionally mutate req.Header in place to verify cloneRequest isolates httpcache.
+			req.Header.Set("Authorization", tok)
+			return next.RoundTrip(req)
+		})
+	}
+
+	upstreamCalls := 0
+	var seenAuth []string
+	mockTransport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		seenAuth = append(seenAuth, req.Header.Get("Authorization"))
+		return newCacheTestResponse(http.StatusOK, http.Header{
+			"Cache-Control": {"private, max-age=3600"},
+			"Date":          {responseDate},
+			"Etag":          {`W/"etag-1"`},
+			"Vary":          {"Accept, Authorization"},
+		}), nil
+	})
+
+	cc := &clientCreator{integrationID: 10}
+	WithClientCachingV2(func() httpcache.Cache { return memoryCache })(cc)
+
+	client := &http.Client{Transport: mockTransport}
+	applyMiddleware(client, [][]ClientMiddleware{
+		cc.buildAuthAndCacheMiddleware(rotatingAuth, "installation_10_100_"),
+	})
+
+	first := assertCacheTestRequest(t, client, requestURL, http.StatusOK)
+	if first.Header.Get(httpcache.XFromCache) != "" {
+		t.Fatalf("first response unexpectedly served from cache")
+	}
+	if upstreamCalls != 1 || len(seenAuth) != 1 || seenAuth[0] != "token secret-1" {
+		t.Fatalf("unexpected first upstream call: calls=%d auth=%v", upstreamCalls, seenAuth)
+	}
+
+	cachedBytes, ok := memoryCache.Get("installation_10_100_" + requestURL)
+	if !ok {
+		t.Fatalf("expected scoped cache entry to exist")
+	}
+	if bytes.Contains(cachedBytes, []byte("secret-1")) {
+		t.Fatalf("cached entry leaked authorization token: %s", string(cachedBytes))
+	}
+
+	second := assertCacheTestRequest(t, client, requestURL, http.StatusOK)
+	if second.Header.Get(httpcache.XFromCache) == "" {
+		t.Fatalf("second response expected from cache after token rotation")
+	}
+	if upstreamCalls != 1 {
+		t.Fatalf("expected 1 upstream call total, got %d", upstreamCalls)
+	}
+}
+
+func TestScopedCacheIsolatesInstallations(t *testing.T) {
+	const requestURL = "https://api.github.com/repos/palantir/private/issues/1"
+
+	sharedCache := httpcache.NewMemoryCache()
+	responseDate := time.Now().UTC().Format(http.TimeFormat)
+
+	makeClient := func(scope, owner string, calls *int) *http.Client {
+		auth := func(next http.RoundTripper) http.RoundTripper {
+			return roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				req.Header.Set("Authorization", "token "+owner)
+				return next.RoundTrip(req)
+			})
+		}
+		mock := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+			*calls++
+			return newCacheTestResponse(http.StatusOK, http.Header{
+				"Cache-Control": {"private, max-age=3600"},
+				"Date":          {responseDate},
+				"Vary":          {"Authorization"},
+				"X-Owner":       {owner},
+			}), nil
+		})
+		cc := &clientCreator{integrationID: 10}
+		WithClientCachingV2(func() httpcache.Cache { return sharedCache })(cc)
+		c := &http.Client{Transport: mock}
+		applyMiddleware(c, [][]ClientMiddleware{cc.buildAuthAndCacheMiddleware(auth, scope)})
+		return c
+	}
+
+	calls := 0
+	clientA := makeClient("installation_10_100_", "install-100", &calls)
+	clientB := makeClient("installation_10_200_", "install-200", &calls)
+
+	respA1 := assertCacheTestRequest(t, clientA, requestURL, http.StatusOK)
+	if got := respA1.Header.Get("X-Owner"); got != "install-100" {
+		t.Fatalf("expected install-100, got %q", got)
+	}
+
+	respB1 := assertCacheTestRequest(t, clientB, requestURL, http.StatusOK)
+	if got := respB1.Header.Get("X-Owner"); got != "install-200" {
+		t.Fatalf("cross-installation cache leak: expected install-200, got %q", got)
+	}
+	if respB1.Header.Get(httpcache.XFromCache) != "" {
+		t.Fatalf("clientB unexpectedly got cached response from clientA")
+	}
+	if calls != 2 {
+		t.Fatalf("expected 2 upstream calls, got %d", calls)
+	}
+
+	respA2 := assertCacheTestRequest(t, clientA, requestURL, http.StatusOK)
+	if respA2.Header.Get(httpcache.XFromCache) == "" || respA2.Header.Get("X-Owner") != "install-100" {
+		t.Fatalf("expected cached install-100 response on retry")
+	}
+	if calls != 2 {
+		t.Fatalf("expected no extra upstream call on cache hit, got %d", calls)
+	}
+}
+
+func TestCachePreferLastModified(t *testing.T) {
+	const (
+		requestURL   = "https://api.github.com/repos/palantir/go-githubapp/issues/437"
+		lastModified = "Mon, 14 Oct 2024 01:13:57 GMT"
+	)
+
+	tests := map[string]struct {
+		InitialHeaders          http.Header
+		ExpectedIfModifiedSince string
+		ExpectedIfNoneMatch     string
+	}{
+		"stripsETagWhenLastModifiedPresent": {
+			InitialHeaders: http.Header{
+				"Cache-Control": {"private, max-age=60"},
+				"Etag":          {`W/"auth-bound-etag"`},
+				"Last-Modified": {lastModified},
+			},
+			ExpectedIfModifiedSince: lastModified,
+			ExpectedIfNoneMatch:     "",
+		},
+		"keepsETagWhenLastModifiedAbsent": {
+			InitialHeaders: http.Header{
+				"Cache-Control": {"private, max-age=60"},
+				"Etag":          {`W/"only-etag"`},
+			},
+			ExpectedIfModifiedSince: "",
+			ExpectedIfNoneMatch:     `W/"only-etag"`,
+		},
+	}
+
+	for name, tc := range tests {
+		t.Run(name, func(t *testing.T) {
+			memoryCache := httpcache.NewMemoryCache()
+			responseDate := time.Now().UTC().Format(http.TimeFormat)
+
+			calls := 0
+			mock := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					h := tc.InitialHeaders.Clone()
+					h.Set("Date", responseDate)
+					return newCacheTestResponse(http.StatusOK, h), nil
+				}
+				if got := req.Header.Get("If-Modified-Since"); got != tc.ExpectedIfModifiedSince {
+					t.Errorf("If-Modified-Since: expected %q, got %q", tc.ExpectedIfModifiedSince, got)
+				}
+				if got := req.Header.Get("If-None-Match"); got != tc.ExpectedIfNoneMatch {
+					t.Errorf("If-None-Match: expected %q, got %q", tc.ExpectedIfNoneMatch, got)
+				}
+				return newCacheTestResponse(http.StatusNotModified, http.Header{"Date": {responseDate}}), nil
+			})
+
+			cc := &clientCreator{integrationID: 10}
+			WithClientCachingV2(
+				func() httpcache.Cache { return memoryCache },
+				WithCacheAlwaysValidate(true),
+				WithCachePreferLastModified(true),
+			)(cc)
+
+			client := &http.Client{Transport: mock}
+			applyMiddleware(client, [][]ClientMiddleware{cc.cacheMiddleware("installation_10_100_")})
+
+			assertCacheTestRequest(t, client, requestURL, http.StatusOK)
+			second := assertCacheTestRequest(t, client, requestURL, http.StatusOK)
+			if second.Header.Get(httpcache.XFromCache) == "" {
+				t.Fatalf("expected 304 revalidated response to be marked from cache")
+			}
+			if calls != 2 {
+				t.Fatalf("expected 2 upstream calls, got %d", calls)
+			}
+		})
+	}
 }
