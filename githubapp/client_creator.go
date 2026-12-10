@@ -125,16 +125,18 @@ func NewClientCreator(v3BaseURL, v4BaseURL string, integrationID int64, privKeyB
 }
 
 type clientCreator struct {
-	v3BaseURL      string
-	v4BaseURL      string
-	integrationID  int64
-	privKeyBytes   []byte
-	userAgent      string
-	middleware     []ClientMiddleware
-	cacheFunc      func() httpcache.Cache
-	alwaysValidate bool
-	timeout        time.Duration
-	transport      http.RoundTripper
+	v3BaseURL          string
+	v4BaseURL          string
+	integrationID      int64
+	privKeyBytes       []byte
+	userAgent          string
+	middleware         []ClientMiddleware
+	cacheFunc          func() httpcache.Cache
+	alwaysValidate     bool
+	scopedCaching      bool
+	preferLastModified bool
+	timeout            time.Duration
+	transport          http.RoundTripper
 }
 
 var _ ClientCreator = &clientCreator{}
@@ -161,6 +163,45 @@ func WithClientCaching(alwaysValidate bool, cache func() httpcache.Cache) Client
 	return func(c *clientCreator) {
 		c.cacheFunc = cache
 		c.alwaysValidate = alwaysValidate
+		c.scopedCaching = false
+		c.preferLastModified = false
+	}
+}
+
+// ClientCachingOption configures HTTP caching behavior for WithClientCachingV2.
+type ClientCachingOption func(c *clientCreator)
+
+// WithCacheAlwaysValidate configures the HTTP cache to validate all saved
+// responses before returning them by rewriting Cache-Control max-age to 0.
+func WithCacheAlwaysValidate(alwaysValidate bool) ClientCachingOption {
+	return func(c *clientCreator) {
+		c.alwaysValidate = alwaysValidate
+	}
+}
+
+// WithCachePreferLastModified configures the HTTP cache to remove ETag headers
+// from responses that also include a Last-Modified header, forcing time-based
+// conditional requests (If-Modified-Since) that remain valid across token rotations.
+func WithCachePreferLastModified(prefer bool) ClientCachingOption {
+	return func(c *clientCreator) {
+		c.preferLastModified = prefer
+	}
+}
+
+// WithClientCachingV2 sets an HTTP cache placed outside authentication middleware
+// and namespaces cache keys per authentication scope (app or installation) so
+// rotating installation tokens do not invalidate cache entries and shared caches
+// do not leak responses across installations.
+//
+// For token clients created via NewTokenClient or NewTokenSourceClient, callers
+// sharing a cache instance remain responsible for isolating distinct OAuth users.
+func WithClientCachingV2(cache func() httpcache.Cache, opts ...ClientCachingOption) ClientOption {
+	return func(c *clientCreator) {
+		c.cacheFunc = cache
+		c.scopedCaching = true
+		for _, opt := range opts {
+			opt(c)
+		}
 	}
 }
 
@@ -191,10 +232,7 @@ func (c *clientCreator) NewAppClient() (*github.Client, error) {
 	base := c.newHTTPClient()
 	installation, transportError := newAppInstallation(c.integrationID, c.privKeyBytes, c.v3BaseURL)
 
-	middleware := []ClientMiddleware{installation}
-	if c.cacheFunc != nil {
-		middleware = append(middleware, cache(c.cacheFunc), cacheControl(c.alwaysValidate))
-	}
+	middleware := c.buildAuthAndCacheMiddleware(installation, fmt.Sprintf("app_%d_", c.integrationID))
 
 	client, err := c.newClient(base, middleware, "application", 0)
 	if err != nil {
@@ -228,10 +266,7 @@ func (c *clientCreator) NewInstallationClient(installationID int64) (*github.Cli
 	base := c.newHTTPClient()
 	installation, transportError := newInstallation(c.integrationID, installationID, c.privKeyBytes, c.v3BaseURL)
 
-	middleware := []ClientMiddleware{installation}
-	if c.cacheFunc != nil {
-		middleware = append(middleware, cache(c.cacheFunc), cacheControl(c.alwaysValidate))
-	}
+	middleware := c.buildAuthAndCacheMiddleware(installation, fmt.Sprintf("installation_%d_%d_", c.integrationID, installationID))
 
 	client, err := c.newClient(base, middleware, fmt.Sprintf("installation: %d", installationID), installationID)
 	if err != nil {
@@ -269,10 +304,7 @@ func (c *clientCreator) NewTokenClient(token string) (*github.Client, error) {
 func (c *clientCreator) NewTokenSourceClient(ts oauth2.TokenSource) (*github.Client, error) {
 	tc := oauth2.NewClient(context.Background(), ts)
 
-	middleware := []ClientMiddleware{}
-	if c.cacheFunc != nil {
-		middleware = append(middleware, cache(c.cacheFunc), cacheControl(c.alwaysValidate))
-	}
+	middleware := c.cacheMiddleware("")
 
 	return c.newClient(tc, middleware, "oauth token", 0)
 }
@@ -377,6 +409,74 @@ func newInstallation(integrationID, installationID int64, privKeyBytes []byte, v
 		return itr
 	}
 	return installation, &transportError
+}
+
+func (c *clientCreator) buildAuthAndCacheMiddleware(auth ClientMiddleware, scope string) []ClientMiddleware {
+	if c.cacheFunc == nil {
+		return []ClientMiddleware{auth}
+	}
+	if c.scopedCaching {
+		return append(c.cacheMiddleware(scope), auth)
+	}
+	return append([]ClientMiddleware{auth}, c.cacheMiddleware("")...)
+}
+
+func (c *clientCreator) cacheMiddleware(scope string) []ClientMiddleware {
+	if c.cacheFunc == nil {
+		return nil
+	}
+	cacheFunc := c.cacheFunc
+	if c.scopedCaching && scope != "" {
+		base := c.cacheFunc
+		cacheFunc = func() httpcache.Cache {
+			return &prefixedCache{
+				prefix: scope,
+				cache:  base(),
+			}
+		}
+	}
+	mw := []ClientMiddleware{cache(cacheFunc)}
+	if c.preferLastModified {
+		mw = append(mw, preferLastModified)
+	}
+	mw = append(mw, cacheControl(c.alwaysValidate))
+	if c.scopedCaching {
+		mw = append(mw, cloneRequest)
+	}
+	return mw
+}
+
+type prefixedCache struct {
+	prefix string
+	cache  httpcache.Cache
+}
+
+func (p *prefixedCache) Get(key string) ([]byte, bool) {
+	return p.cache.Get(p.prefix + key)
+}
+
+func (p *prefixedCache) Set(key string, responseBytes []byte) {
+	p.cache.Set(p.prefix+key, responseBytes)
+}
+
+func (p *prefixedCache) Delete(key string) {
+	p.cache.Delete(p.prefix + key)
+}
+
+func preferLastModified(next http.RoundTripper) http.RoundTripper {
+	return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		resp, err := next.RoundTrip(r)
+		if resp != nil && resp.Header.Get("Last-Modified") != "" {
+			resp.Header.Del("ETag")
+		}
+		return resp, err
+	})
+}
+
+func cloneRequest(next http.RoundTripper) http.RoundTripper {
+	return roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		return next.RoundTrip(r.Clone(r.Context()))
+	})
 }
 
 func cache(cacheFunc func() httpcache.Cache) ClientMiddleware {
